@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --from=whisper-build /src/build/bin/whisper-cli /usr/local/bin/whisper-cli
-RUN mkdir -p /app/models && python3 -c "import urllib.request; urllib.request.urlretrieve('https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin','/app/models/ggml-base-q5_1.bin')"
+RUN mkdir -p /app/models && python3 -c "import urllib.request; urllib.request.urlretrieve('https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin','/app/models/ggml-tiny-q5_1.bin')"
 COPY server.py .
 ENV EXTRACTUM_OUT=/tmp/extractum-downloads PYTHONUNBUFFERED=1
 CMD ["python3", "server.py"]

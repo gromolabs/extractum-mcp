@@ -184,11 +184,11 @@ def asr(audio):
     except Exception:
         pass
     cli = os.environ.get("EXTRACTUM_WHISPER_CLI") or ("/usr/local/bin/whisper-cli" if os.path.exists("/usr/local/bin/whisper-cli") else os.path.expanduser("~/.cache/extractum-whisper/src/build/bin/whisper-cli"))
-    model = os.environ.get("EXTRACTUM_WHISPER_MODEL_FILE") or ("/app/models/ggml-base-q5_1.bin" if os.path.exists("/app/models/ggml-base-q5_1.bin") else os.path.expanduser("~/.cache/extractum-whisper/ggml-base-q5_1.bin"))
+    model = os.environ.get("EXTRACTUM_WHISPER_MODEL_FILE") or ("/app/models/ggml-tiny-q5_1.bin" if os.path.exists("/app/models/ggml-tiny-q5_1.bin") else os.path.expanduser("~/.cache/extractum-whisper/ggml-tiny-q5_1.bin"))
     if os.path.exists(cli) and os.path.exists(model):
         wav = audio + ".16k.wav"
         run([FFMPEG, "-y", "-i", audio, "-ar", "16000", "-ac", "1", wav], 300)
-        rc, out, err = run([cli, "-m", model, "-f", wav, "-nt", "-l", "auto", "-t", "4"], 900)
+        rc, out, err = run([cli, "-m", model, "-f", wav, "-nt", "-l", "auto", "-t", "2"], 900)
         if rc == 0 and out.strip():
             return out.strip(), "whisper.cpp"
         raise RuntimeError(f"whisper.cpp failed rc={rc}: {(err or out)[-400:]}")
