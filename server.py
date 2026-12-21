@@ -87,7 +87,101 @@ def download_audio(url, tmp):
         raise RuntimeError(f"audio download failed: {err.strip()[-500:]}")
     return os.path.join(tmp, "a.mp3")
 
+
+# --- YouTube caption routes avoiding yt-dlp player bot block ---
+import html as _html, urllib.parse, urllib.request, xml.etree.ElementTree as ET
+def _yt_id(url):
+    m=re.search(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})",url or "")
+    return m.group(1) if m else None
+def _fetch(url,headers=None,data=None,timeout=25):
+    req=urllib.request.Request(url,data=data,headers=headers or {"User-Agent":"Mozilla/5.0"})
+    return urllib.request.urlopen(req,timeout=timeout).read()
+def _parse_timedtext(data):
+    # JSON3
+    try:
+        j=json.loads(data); lines=[]
+        for ev in j.get("events",[]):
+            t="".join(seg.get("utf8","") for seg in ev.get("segs",[])).strip()
+            if t and (not lines or lines[-1]!=t): lines.append(t)
+        if lines: return " ".join(lines)
+    except Exception: pass
+    # XML
+    try:
+        root=ET.fromstring(data); lines=[]
+        for el in root.iter():
+            if el.text and el.tag.split("}")[-1] in ("text","p","s"):
+                t=_html.unescape(el.text).strip()
+                if t and (not lines or lines[-1]!=t): lines.append(t)
+        # p contains s children -> dedupe handled roughly
+        if lines: return " ".join(lines)
+    except Exception: pass
+    return None
+def _track_text(base):
+    for fmt in ("json3","srv3",""):
+        u=base+("&fmt="+fmt if fmt else "")
+        try:
+            t=_parse_timedtext(_fetch(u,{"User-Agent":"Mozilla/5.0"}))
+            if t: return t
+        except Exception: continue
+    return None
+def yt_timedtext(vid):
+    data=_fetch(f"https://www.youtube.com/api/timedtext?v={vid}&type=list",{"User-Agent":"Mozilla/5.0"})
+    if not data: raise RuntimeError("timedtext list empty")
+    root=ET.fromstring(data); tracks=[el.attrib for el in root.iter() if el.tag.split("}")[-1]=="track"]
+    if not tracks: raise RuntimeError("timedtext no tracks")
+    pref=sorted(tracks,key=lambda t: (0 if t.get("lang_code") in ("en","hi","bn") else 1))
+    for t in pref:
+        q=urllib.parse.urlencode({"v":vid,"lang":t.get("lang_code",""),**({"name":t["name"]} if t.get("name") else {}),**({"kind":t["kind"]} if t.get("kind") else {})})
+        text=_track_text(f"https://www.youtube.com/api/timedtext?{q}")
+        if text: return text,f"timedtext:{t.get('lang_code')}"
+    raise RuntimeError("timedtext tracks unreadable")
+def yt_innertube(vid):
+    clients=[("IOS","20.10.4","com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)","5"),
+             ("ANDROID_VR","1.62.27","com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip","28"),
+             ("WEB","2.20240726.00.00","Mozilla/5.0 (Windows NT 10.0; Win64; x64)","1"),
+             ("TVHTML5","7.20240724.13.00","Mozilla/5.0","7")]
+    errs=[]
+    for name,ver,ua,cid in clients:
+        body=json.dumps({"context":{"client":{"clientName":name,"clientVersion":ver,"hl":"en","gl":"US"}},"videoId":vid,"contentCheckOk":True,"racyCheckOk":True,
+                         "playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}).encode()
+        try:
+            d=json.loads(_fetch("https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+                {"Content-Type":"application/json","User-Agent":ua,"X-YouTube-Client-Name":cid,"X-YouTube-Client-Version":ver},body))
+            status=d.get("playabilityStatus",{}).get("status")
+            tracks=d.get("captions",{}).get("playerCaptionsTracklistRenderer",{}).get("captionTracks",[])
+            title=d.get("videoDetails",{}).get("title")
+            if not tracks: errs.append(f"{name}:{status} no-captions"); continue
+            pref=sorted(tracks,key=lambda t:(0 if t.get("languageCode") in ("en","hi","bn") else 1, 0 if t.get("kind")!="asr" else 1))
+            for t in pref:
+                text=_track_text(t["baseUrl"])
+                if text: return text,f"innertube-{name.lower()}:{t.get('languageCode')}",title
+            errs.append(f"{name}:tracks unreadable")
+        except Exception as e: errs.append(f"{name}:{e}")
+    raise RuntimeError("innertube failed: "+"; ".join(errs))
+def yt_transcript(url):
+    vid=_yt_id(url)
+    if not vid: return None
+    errors=[]
+    try:
+        text,src=yt_timedtext(vid); return {"transcript":text,"source":src,"title":None}
+    except Exception as e: errors.append(str(e))
+    try:
+        text,src,title=yt_innertube(vid); return {"transcript":text,"source":src,"title":title}
+    except Exception as e: errors.append(str(e))
+    # yt-dlp player clients fallback
+    for client in ("ios","android","tv","web"):
+        try:
+            rc,out,err=run([YTDLP,"-J","--no-warnings","--extractor-args",f"youtube:player_client={client}",url],90)
+            if rc==0:
+                m=json.loads(out); text,src=captions_text(m)
+                if text: return {"transcript":text,"source":f"yt-dlp-{client}:{src}","title":m.get("title")}
+            errors.append(f"yt-dlp-{client}:{(err or '')[-200:]}")
+        except Exception as e: errors.append(f"yt-dlp-{client}:{e}")
+    raise RuntimeError("YouTube transcript blocked all routes: "+" | ".join(errors)[:900])
+
 def get_transcript(url):
+    if _yt_id(url):
+        return yt_transcript(url)
     m = meta(url)
     text, source = captions_text(m)
     if text:
