@@ -5,3 +5,6 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /
+    envVars:
+      - key: YOUTUBE_INNERTUBE_API_KEY
+        sync: false

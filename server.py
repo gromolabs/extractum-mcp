@@ -136,6 +136,7 @@ def yt_timedtext(vid):
         if text: return text,f"timedtext:{t.get('lang_code')}"
     raise RuntimeError("timedtext tracks unreadable")
 def yt_innertube(vid):
+    if not os.environ.get("YOUTUBE_INNERTUBE_API_KEY"): raise RuntimeError("innertube skipped: YOUTUBE_INNERTUBE_API_KEY not set")
     clients=[("IOS","20.10.4","com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)","5"),
              ("ANDROID_VR","1.62.27","com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip","28"),
              ("WEB","2.20240726.00.00","Mozilla/5.0 (Windows NT 10.0; Win64; x64)","1"),
@@ -145,7 +146,7 @@ def yt_innertube(vid):
         body=json.dumps({"context":{"client":{"clientName":name,"clientVersion":ver,"hl":"en","gl":"US"}},"videoId":vid,"contentCheckOk":True,"racyCheckOk":True,
                          "playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}}}).encode()
         try:
-            d=json.loads(_fetch("https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+            d=json.loads(_fetch("https://www.youtube.com/youtubei/v1/player?key="+os.environ.get("YOUTUBE_INNERTUBE_API_KEY","")+"",
                 {"Content-Type":"application/json","User-Agent":ua,"X-YouTube-Client-Name":cid,"X-YouTube-Client-Version":ver},body))
             status=d.get("playabilityStatus",{}).get("status")
             tracks=d.get("captions",{}).get("playerCaptionsTracklistRenderer",{}).get("captionTracks",[])
