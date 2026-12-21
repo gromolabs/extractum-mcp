@@ -16,13 +16,23 @@ OUT = os.environ.get("EXTRACTUM_OUT", os.path.expanduser("~/extractum-downloads"
 PORT = int(os.environ.get("PORT", "8000"))
 PUBLIC_BASE = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_BASE_URL")
                or "https://extractum-mcp.onrender.com").rstrip("/")
-_FILES = {}  # token -> (path, filename, expiry)
-_FILES_LOCK = threading.Lock()
-def public_file_url(path):
-    token = uuid.uuid4().hex
-    with _FILES_LOCK:
-        _FILES[token] = (path, os.path.basename(path), time.time() + 24*3600)
-    return f"{PUBLIC_BASE}/files/{token}"
+ALLOWED_HOSTS = ("instagram.com","youtube.com","youtu.be","tiktok.com","facebook.com",
+                 "x.com","twitter.com","threads.com","threads.net","linkedin.com","lnkd.in","fb.watch")
+def check_url(url):
+    import urllib.parse as _up
+    parts=_up.urlparse(url or ""); host=(parts.hostname or "").lower()
+    if parts.scheme not in ("http","https") or not any(host==h or host.endswith("."+h) for h in ALLOWED_HOSTS):
+        raise ValueError(f"Unsupported URL host: {host or url}")
+    return url
+def publish(path):
+    os.makedirs(OUT, exist_ok=True)
+    ext=re.sub(r"[^a-z0-9.]","",os.path.splitext(path)[1].lower()) or ".bin"
+    name=uuid.uuid4().hex+ext
+    dest=os.path.join(OUT,name)
+    if os.path.abspath(path)!=os.path.abspath(dest):
+        shutil.move(path,dest)
+    return f"{PUBLIC_BASE}/files/{name}"
+public_file_url=publish
 
 def run(cmd, timeout=600):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -123,7 +133,7 @@ def _ig_post(url):
             "webpage_url": f"https://www.instagram.com/p/{code}/"}
 
 def get_images(url):
-    ig = _ig_post(url)
+    check_url(url); ig = _ig_post(url)
     if ig: return {"images": ig["images"], "image_count": ig["image_count"],
                    "caption": ig["caption"], "author": ig["author"], "note": ig["note"]}
     m = meta(url)
@@ -132,6 +142,7 @@ def get_images(url):
             "author": m.get("uploader") or m.get("channel")}
 
 def extract_link(url):
+    check_url(url)
     try:
         m = meta(url)
     except Exception as e:
@@ -180,6 +191,7 @@ def asr(audio):
         rc, out, err = run([cli, "-m", model, "-f", wav, "-nt", "-l", "auto", "-t", "4"], 900)
         if rc == 0 and out.strip():
             return out.strip(), "whisper.cpp"
+        raise RuntimeError(f"whisper.cpp failed rc={rc}: {(err or out)[-400:]}")
     raise RuntimeError("No ASR available: pip install faster-whisper, or set EXTRACTUM_WHISPER_CLI + EXTRACTUM_WHISPER_MODEL_FILE")
 
 def download_audio(url, tmp):
@@ -370,6 +382,7 @@ def yt_transcript(url):
     raise RuntimeError("YouTube transcript blocked all routes: "+" | ".join(errors)[:900])
 
 def get_transcript(url):
+    check_url(url)
     if _yt_id(url):
         return yt_transcript(url)
     m = meta(url)
@@ -381,6 +394,7 @@ def get_transcript(url):
     return {"transcript": text, "source": source, "title": m.get("title")}
 
 def download_highest_video(url, out_dir=None):
+    check_url(url)
     if not out_dir:
         try:
             m = meta(url); durl, df = direct_progressive(m)
@@ -400,6 +414,7 @@ def download_highest_video(url, out_dir=None):
             "note": "Public download link, expires in 24 hours."}
 
 def download_mp3(url, out_dir=None):
+    check_url(url)
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
     rc, out, err = run([YTDLP, "-x", "--audio-format", "mp3",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", url], 900)
@@ -467,20 +482,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
     def do_GET(self):
         if self.path.startswith("/files/"):
-            token = self.path.split("/files/", 1)[1].split("?")[0].strip("/")
-            with _FILES_LOCK:
-                entry = _FILES.get(token)
-            if not entry or entry[2] < time.time() or not os.path.exists(entry[0]):
+            name=self.path.split("/files/",1)[1].split("?")[0].strip("/")
+            if not re.fullmatch(r"[0-9a-f]{32}\.[a-z0-9]+", name):
+                return self._send(404, {"error": "not found"})
+            path=os.path.join(OUT,name)
+            if not os.path.isfile(path):
                 return self._send(404, {"error": "link expired or not found; call the download tool again"})
-            path, filename, _exp = entry
-            ctype = "audio/mpeg" if filename.lower().endswith(".mp3") else "video/mp4"
+            ctype="audio/mpeg" if name.endswith(".mp3") else "video/mp4"
             self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(os.path.getsize(path)))
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Type",ctype)
+            self.send_header("Content-Length",str(os.path.getsize(path)))
+            self.send_header("Content-Disposition",f'attachment; filename="{name}"')
             self.end_headers()
-            with open(path, "rb") as fh:
-                shutil.copyfileobj(fh, self.wfile, 1024*256)
+            with open(path,"rb") as fh: shutil.copyfileobj(fh,self.wfile,1024*256)
             return
         if self.path.rstrip("/") in ("", "/health"):
             self._send(200, {"status": "ok", "name": "extractum", "mcp": "/mcp",

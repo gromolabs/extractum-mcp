@@ -8,7 +8,7 @@ RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp /src \
     && cmake --build /src/build -j4 --target whisper-cli
 
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
