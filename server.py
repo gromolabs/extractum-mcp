@@ -159,12 +159,52 @@ def yt_innertube(vid):
             errs.append(f"{name}:tracks unreadable")
         except Exception as e: errs.append(f"{name}:{e}")
     raise RuntimeError("innertube failed: "+"; ".join(errs))
+def _vtt_text(data):
+    lines=[]
+    for line in data.decode("utf-8","ignore").splitlines():
+        line=re.sub(r"<[^>]+>","",line).strip()
+        if not line or "-->" in line or line.isdigit() or line in ("WEBVTT",) or line.startswith(("Kind:","Language:")):
+            continue
+        if lines and (line==lines[-1] or lines[-1].endswith(line)):
+            continue
+        if lines and line.startswith(lines[-1]):
+            lines[-1]=line; continue
+        lines.append(line)
+    return " ".join(lines) if lines else None
+def yt_invidious(vid):
+    # Public Invidious instances fetch captions from their own IP, bypassing
+    # datacenter-IP LOGIN_REQUIRED blocks. Discover live API instances, seed fallback.
+    hosts=["yt.chocolatemoo53.com"]
+    try:
+        inst=json.loads(_fetch("https://api.invidious.io/instances.json",timeout=10))
+        for name,info in inst:
+            if info.get("type")=="https" and info.get("api") and name not in hosts:
+                hosts.append(name)
+    except Exception: pass
+    errs=[]
+    for h in hosts[:6]:
+        try:
+            j=json.loads(_fetch(f"https://{h}/api/v1/captions/{vid}",timeout=15))
+            caps=j.get("captions") or []
+            if not caps: errs.append(f"{h}:no-captions"); continue
+            pref=sorted(caps,key=lambda c:(0 if c.get("languageCode") in ("en","hi","bn") else 1))
+            for c in pref:
+                u=c.get("url") or ""
+                if u.startswith("/"): u=f"https://{h}"+u
+                text=_vtt_text(_fetch(u,timeout=30))
+                if text: return text,f"invidious:{h}:{c.get('languageCode')}"
+            errs.append(f"{h}:unreadable")
+        except Exception as e: errs.append(f"{h}:{e}")
+    raise RuntimeError("invidious failed: "+"; ".join(errs)[:400])
 def yt_transcript(url):
     vid=_yt_id(url)
     if not vid: return None
     errors=[]
     try:
         text,src=yt_timedtext(vid); return {"transcript":text,"source":src,"title":None}
+    except Exception as e: errors.append(str(e))
+    try:
+        text,src=yt_invidious(vid); return {"transcript":text,"source":src,"title":None}
     except Exception as e: errors.append(str(e))
     try:
         text,src,title=yt_innertube(vid); return {"transcript":text,"source":src,"title":title}
