@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp /src \
     && cmake -S /src -B /src/build -DCMAKE_BUILD_TYPE=Release \
-       -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF \
+       -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DGGML_NATIVE=OFF -DGGML_AVX512=OFF \
     && cmake --build /src/build -j4 --target whisper-cli
 
 FROM python:3.12-slim

@@ -410,7 +410,7 @@ def download_highest_video(url, out_dir=None):
     if rc != 0:
         raise RuntimeError(f"download failed: {err.strip()[-500:]}")
     path = out.strip().splitlines()[-1]
-    return {"download_url": public_file_url(path), "path": path, "bytes": os.path.getsize(path),
+    sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
 
 def download_mp3(url, out_dir=None):
@@ -421,7 +421,7 @@ def download_mp3(url, out_dir=None):
     if rc != 0:
         raise RuntimeError(f"mp3 failed: {err.strip()[-500:]}")
     path = out.strip().splitlines()[-1]
-    return {"download_url": public_file_url(path), "path": path, "bytes": os.path.getsize(path),
+    sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
 
 TOOLS = [
