@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: extractum-mcp
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: EXTRACTUM_WHISPER_MODEL
+        value: base
