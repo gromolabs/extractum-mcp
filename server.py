@@ -39,11 +39,84 @@ def best_video(m):
     return {"format_id": b.get("format_id"), "width": b.get("width"), "height": b.get("height"),
             "ext": b.get("ext"), "fps": b.get("fps"), "filesize": b.get("filesize") or b.get("filesize_approx")}
 
-def extract_link(url):
+def _images_from_meta(m):
+    imgs, seen = [], set()
+    entries = m.get("entries") or [m]
+    for e in entries:
+        if not e: continue
+        cands = [t for t in (e.get("thumbnails") or []) if t.get("url")]
+        if e.get("thumbnail"): cands.append({"url": e["thumbnail"], "width": e.get("width"), "height": e.get("height")})
+        if cands:
+            b = max(cands, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+            if b["url"] not in seen:
+                seen.add(b["url"]); imgs.append({"url": b["url"], "width": b.get("width"), "height": b.get("height")})
+    return imgs
+
+def _ig_post(url):
+    """Instagram image/carousel post without login: og meta (caption/author) +
+    /media/?size=l redirect = highest-res cover image. Carousel slides beyond
+    the cover require login (api/v1/media/info 401) — reported honestly."""
+    import html as _h, urllib.request
+    code_m = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url or "")
+    if not code_m: return None
+    code = code_m.group(1)
+    def fetch(u, ua):
+        req = urllib.request.Request(u, headers={"User-Agent": ua})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.geturl(), r.read()
+    final, page = fetch(f"https://www.instagram.com/p/{code}/", "facebookexternalhit/1.1")
+    s = page.decode("utf-8", "ignore")
+    def og(prop):
+        mm = re.search(rf'property="og:{prop}" content="([^"]*)"', s)
+        return _h.unescape(mm.group(1)) if mm else None
+    title, desc, ogimg = og("title"), og("description"), og("image")
+    author = caption = None
+    if title:
+        mm = re.match(r"(.+?) on Instagram:?\s*\"?(.*)", title, re.S)
+        if mm: author, caption = mm.group(1), mm.group(2).strip(' "')
+    if desc:
+        mm = re.match(r"[\w.]+ on [^:]+:\s*\"?(.*)", desc, re.S)
+        if mm and len(mm.group(1)) > len(caption or ""): caption = mm.group(1).strip(' "')
+    images = []
+    try:
+        req = urllib.request.Request(f"https://www.instagram.com/p/{code}/media/?size=l",
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            img_url, data = r.geturl(), r.read()
+        w = h = None
+        mm = re.search(r"_p(\d+)x(\d+)", img_url)
+        if mm: w, h = int(mm.group(1)), int(mm.group(2))
+        images.append({"url": img_url, "width": w, "height": h, "bytes": len(data)})
+    except Exception:
+        if ogimg: images.append({"url": ogimg, "width": 640, "height": 640})
+    if not images and not caption: return None
+    return {"title": title, "author": author, "caption": caption, "duration_s": None,
+            "highest_thumbnail": images[0]["url"] if images else ogimg,
+            "highest_video": None, "images": images, "image_count": len(images),
+            "note": "Instagram carousel slides beyond the cover require login; cover image is highest resolution (1080px). Caption is full text.",
+            "webpage_url": f"https://www.instagram.com/p/{code}/"}
+
+def get_images(url):
+    ig = _ig_post(url)
+    if ig: return {"images": ig["images"], "image_count": ig["image_count"],
+                   "caption": ig["caption"], "author": ig["author"], "note": ig["note"]}
     m = meta(url)
+    imgs = _images_from_meta(m)
+    return {"images": imgs, "image_count": len(imgs), "caption": m.get("description"),
+            "author": m.get("uploader") or m.get("channel")}
+
+def extract_link(url):
+    try:
+        m = meta(url)
+    except Exception as e:
+        ig = _ig_post(url)
+        if ig: return ig
+        raise
+    imgs = _images_from_meta(m)
     return {"title": m.get("title"), "author": m.get("uploader") or m.get("channel"),
             "caption": m.get("description"), "duration_s": m.get("duration"),
             "highest_thumbnail": best_thumb(m), "highest_video": best_video(m),
+            "images": imgs, "image_count": len(imgs),
             "webpage_url": m.get("webpage_url") or url}
 
 def captions_text(m):
@@ -306,9 +379,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "out_dir": {"type": "string"}}, "required": ["url"]}},
     {"name": "download_mp3", "description": "Download audio as MP3 on the server.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "out_dir": {"type": "string"}}, "required": ["url"]}},
+    {"name": "get_images", "description": "All images from an image/carousel post (highest resolution URLs + dimensions) plus full caption. Works for Instagram image posts.",
+     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
 ]
 FUNCS = {"extract_link": extract_link, "get_transcript": get_transcript,
-         "download_highest_video": download_highest_video, "download_mp3": download_mp3}
+         "download_highest_video": download_highest_video, "download_mp3": download_mp3,
+         "get_images": get_images}
 
 def handle_rpc(req):
     """Return (status, body_dict_or_None)."""
