@@ -7,13 +7,22 @@ Uses yt-dlp + ffmpeg only (slim free-tier build). Whisper ASR via faster-whisper
 else whisper.cpp binary (EXTRACTUM_WHISPER_CLI / EXTRACTUM_WHISPER_MODEL_FILE).
 Stdlib-only HTTP layer (stateless streamable HTTP): POST /mcp, GET / health.
 """
-import json, os, re, shutil, subprocess, sys, tempfile, uuid
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 YTDLP = shutil.which("yt-dlp") or os.path.expanduser("~/workspace/whisper-venv/bin/yt-dlp")
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 OUT = os.environ.get("EXTRACTUM_OUT", os.path.expanduser("~/extractum-downloads"))
 PORT = int(os.environ.get("PORT", "8000"))
+PUBLIC_BASE = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_BASE_URL")
+               or "https://extractum-mcp.onrender.com").rstrip("/")
+_FILES = {}  # token -> (path, filename, expiry)
+_FILES_LOCK = threading.Lock()
+def public_file_url(path):
+    token = uuid.uuid4().hex
+    with _FILES_LOCK:
+        _FILES[token] = (path, os.path.basename(path), time.time() + 24*3600)
+    return f"{PUBLIC_BASE}/files/{token}"
 
 def run(cmd, timeout=600):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -37,7 +46,24 @@ def best_video(m):
         return None
     b = max(fmts, key=lambda f: ((f.get("height") or 0), (f.get("tbr") or 0)))
     return {"format_id": b.get("format_id"), "width": b.get("width"), "height": b.get("height"),
-            "ext": b.get("ext"), "fps": b.get("fps"), "filesize": b.get("filesize") or b.get("filesize_approx")}
+            "ext": b.get("ext"), "fps": b.get("fps"), "filesize": b.get("filesize") or b.get("filesize_approx"),
+            "url": b.get("url"), "has_audio": b.get("acodec") not in (None, "none")}
+
+def direct_progressive(m):
+    """Highest direct CDN URL that already has video+audio (Snapgram mechanism).
+    Instagram progressive formats have vcodec/acodec None in yt-dlp meta but are
+    full MP4s; DASH video-only formats have acodec=none. Prefer explicit a+v,
+    else highest-numbered unknown-codec MP4 (IG format 3 = highest)."""
+    fmts = [f for f in (m.get("formats") or []) if f.get("url")]
+    av = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")]
+    if av:
+        b = max(av, key=lambda f: ((f.get("height") or 0), (f.get("tbr") or 0)))
+        return b["url"], b
+    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None and f.get("ext") == "mp4"]
+    if unk:
+        b = max(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id","")).isdigit() else 0)
+        return b["url"], b
+    return None, None
 
 def _images_from_meta(m):
     imgs, seen = [], set()
@@ -113,8 +139,10 @@ def extract_link(url):
         if ig: return ig
         raise
     imgs = _images_from_meta(m)
+    durl, _df = direct_progressive(m)
     return {"title": m.get("title"), "author": m.get("uploader") or m.get("channel"),
             "caption": m.get("description"), "duration_s": m.get("duration"),
+            "download_url": durl,
             "highest_thumbnail": best_thumb(m), "highest_video": best_video(m),
             "images": imgs, "image_count": len(imgs),
             "webpage_url": m.get("webpage_url") or url}
@@ -144,12 +172,12 @@ def asr(audio):
         return " ".join(s.text.strip() for s in segs), f"whisper:{info.language}"
     except Exception:
         pass
-    cli = os.environ.get("EXTRACTUM_WHISPER_CLI") or os.path.expanduser("~/.cache/extractum-whisper/src/build/bin/whisper-cli")
-    model = os.environ.get("EXTRACTUM_WHISPER_MODEL_FILE") or os.path.expanduser("~/.cache/extractum-whisper/ggml-base-q5_1.bin")
+    cli = os.environ.get("EXTRACTUM_WHISPER_CLI") or ("/usr/local/bin/whisper-cli" if os.path.exists("/usr/local/bin/whisper-cli") else os.path.expanduser("~/.cache/extractum-whisper/src/build/bin/whisper-cli"))
+    model = os.environ.get("EXTRACTUM_WHISPER_MODEL_FILE") or ("/app/models/ggml-base-q5_1.bin" if os.path.exists("/app/models/ggml-base-q5_1.bin") else os.path.expanduser("~/.cache/extractum-whisper/ggml-base-q5_1.bin"))
     if os.path.exists(cli) and os.path.exists(model):
         wav = audio + ".16k.wav"
         run([FFMPEG, "-y", "-i", audio, "-ar", "16000", "-ac", "1", wav], 300)
-        rc, out, err = run([cli, "-m", model, "-f", wav, "-nt", "-l", "auto"], 900)
+        rc, out, err = run([cli, "-m", model, "-f", wav, "-nt", "-l", "auto", "-t", "4"], 900)
         if rc == 0 and out.strip():
             return out.strip(), "whisper.cpp"
     raise RuntimeError("No ASR available: pip install faster-whisper, or set EXTRACTUM_WHISPER_CLI + EXTRACTUM_WHISPER_MODEL_FILE")
@@ -353,13 +381,23 @@ def get_transcript(url):
     return {"transcript": text, "source": source, "title": m.get("title")}
 
 def download_highest_video(url, out_dir=None):
+    if not out_dir:
+        try:
+            m = meta(url); durl, df = direct_progressive(m)
+            if durl:
+                bv = best_video(m) or {}
+                return {"download_url": durl, "direct_url": durl, "source": "platform CDN direct (video+sound)",
+                        "width": bv.get("width"), "height": bv.get("height"), "title": m.get("title")}
+        except Exception:
+            pass
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
     rc, out, err = run([YTDLP, "-f", "bv*+ba/b", "--merge-output-format", "mp4",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", url], 1800)
     if rc != 0:
         raise RuntimeError(f"download failed: {err.strip()[-500:]}")
     path = out.strip().splitlines()[-1]
-    return {"path": path, "bytes": os.path.getsize(path)}
+    return {"download_url": public_file_url(path), "path": path, "bytes": os.path.getsize(path),
+            "note": "Public download link, expires in 24 hours."}
 
 def download_mp3(url, out_dir=None):
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
@@ -368,16 +406,17 @@ def download_mp3(url, out_dir=None):
     if rc != 0:
         raise RuntimeError(f"mp3 failed: {err.strip()[-500:]}")
     path = out.strip().splitlines()[-1]
-    return {"path": path, "bytes": os.path.getsize(path)}
+    return {"download_url": public_file_url(path), "path": path, "bytes": os.path.getsize(path),
+            "note": "Public download link, expires in 24 hours."}
 
 TOOLS = [
-    {"name": "extract_link", "description": "Resolve any social media link: title, author, caption, highest thumbnail URL, highest video info.",
+    {"name": "extract_link", "description": "Resolve any social media link: title, author, caption, highest thumbnail URL, highest video info, and download_url (public direct video link when available).",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
     {"name": "get_transcript", "description": "Full transcript of a video/reel. Built-in captions first, else Whisper speech-to-text.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
-    {"name": "download_highest_video", "description": "Download highest available quality video with sound (merged MP4) on the server.",
+    {"name": "download_highest_video", "description": "Highest quality video with sound. Returns a PUBLIC download_url (platform CDN direct link, or a served /files link) the user can open and download.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "out_dir": {"type": "string"}}, "required": ["url"]}},
-    {"name": "download_mp3", "description": "Download audio as MP3 on the server.",
+    {"name": "download_mp3", "description": "Audio as MP3. Returns a PUBLIC download_url the user can open and download (expires 24h).",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "out_dir": {"type": "string"}}, "required": ["url"]}},
     {"name": "get_images", "description": "All images from an image/carousel post (highest resolution URLs + dimensions) plus full caption. Works for Instagram image posts.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
@@ -427,6 +466,22 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
     def do_GET(self):
+        if self.path.startswith("/files/"):
+            token = self.path.split("/files/", 1)[1].split("?")[0].strip("/")
+            with _FILES_LOCK:
+                entry = _FILES.get(token)
+            if not entry or entry[2] < time.time() or not os.path.exists(entry[0]):
+                return self._send(404, {"error": "link expired or not found; call the download tool again"})
+            path, filename, _exp = entry
+            ctype = "audio/mpeg" if filename.lower().endswith(".mp3") else "video/mp4"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(os.path.getsize(path)))
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 1024*256)
+            return
         if self.path.rstrip("/") in ("", "/health"):
             self._send(200, {"status": "ok", "name": "extractum", "mcp": "/mcp",
                              "tools": [t["name"] for t in TOOLS]})
