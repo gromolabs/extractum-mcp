@@ -30,8 +30,8 @@ https://extractum-mcp.onrender.com/mcp
 3. **New +** → **Blueprint** → connect the repo → Render reads `render.yaml`
    and creates the `extractum-mcp` web service on the **free** plan.
    (Or: **New +** → **Web Service** → pick repo → Runtime: **Docker** → Free.)
-4. Wait for the build (first build installs yt-dlp + faster-whisper + ffmpeg,
-   a few minutes). When it says **Live**, your link is:
+4. Wait for the build (first build installs yt-dlp + ffmpeg only (slim build,
+   a few minutes)). When it says **Live**, your link is:
 
    ```
    https://extractum-mcp.onrender.com/mcp
@@ -72,8 +72,11 @@ Then just ask the AI: *"Use extractum to get the transcript of <link>"*.
 - Downloads save on the server (`/tmp/extractum-downloads`), not on your
   phone — the tool returns the server path + size. For files on your own
   machine, use the local stdio version (`extractum-mcp.zip`).
-- Whisper ASR runs on CPU (`base` model); long videos take proportionally
-  longer. Caption tracks are instant when the platform provides them.
+- Caption tracks are instant when the platform provides them. ASR
+  (speech-to-text for videos with no captions) is NOT bundled in this slim
+  deploy — faster-whisper made the free-tier Docker build time out.
+  `get_transcript` still works via captions; for ASR, run the local
+  version or add faster-whisper back on a paid/bigger instance.
 
 ## Run locally (test)
 

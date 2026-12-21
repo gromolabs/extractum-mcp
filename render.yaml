@@ -5,6 +5,3 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /
-    envVars:
-      - key: EXTRACTUM_WHISPER_MODEL
-        value: base

@@ -3,7 +3,7 @@
 
 One URL endpoint AI apps connect to, e.g. https://<app>.onrender.com/mcp
 Tools: extract_link, get_transcript, download_highest_video, download_mp3.
-Uses yt-dlp + ffmpeg; Whisper ASR via faster-whisper if installed,
+Uses yt-dlp + ffmpeg only (slim free-tier build). Whisper ASR via faster-whisper if installed,
 else whisper.cpp binary (EXTRACTUM_WHISPER_CLI / EXTRACTUM_WHISPER_MODEL_FILE).
 Stdlib-only HTTP layer (stateless streamable HTTP): POST /mcp, GET / health.
 """
