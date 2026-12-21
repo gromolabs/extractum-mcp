@@ -196,10 +196,58 @@ def yt_invidious(vid):
             errs.append(f"{h}:unreadable")
         except Exception as e: errs.append(f"{h}:{e}")
     raise RuntimeError("invidious failed: "+"; ".join(errs)[:400])
+def _parse_vtt(data):
+    if isinstance(data,bytes): data=data.decode("utf-8","ignore")
+    lines=[]
+    for raw in data.splitlines():
+        line=re.sub(r"<[^>]+>","",raw).strip()
+        if not line or "-->" in line or line=="WEBVTT" or line.startswith(("Kind:","Language:")) or line.isdigit():
+            continue
+        if not lines or lines[-1]!=line: lines.append(line)
+    # Rolling auto-captions repeat growing prefixes; drop a line that the next line extends.
+    cleaned=[l for i,l in enumerate(lines) if i+1>=len(lines) or not lines[i+1].startswith(l)]
+    return " ".join(cleaned) if cleaned else None
+def yt_invidious(vid):
+    # Public Invidious instances fetch captions server-side, so this route works
+    # from datacenter IPs that YouTube blocks directly (Render LOGIN_REQUIRED).
+    instances=[]
+    try:
+        data=json.loads(_fetch("https://api.invidious.io/instances.json",timeout=15))
+        for _name,info in data:
+            if isinstance(info,dict) and info.get("api") and info.get("type")=="https" and info.get("uri"):
+                instances.append(info["uri"].rstrip("/"))
+    except Exception:
+        pass
+    for fallback in ("https://yt.chocolatemoo53.com",):
+        if fallback not in instances: instances.append(fallback)
+    errs=[]
+    for base in instances[:6]:
+        try:
+            data=json.loads(_fetch(f"{base}/api/v1/captions/{vid}",timeout=20))
+            tracks=data.get("captions") or []
+            if not tracks: errs.append(f"{base}:no-captions"); continue
+            def rank(t):
+                lang=(t.get("languageCode") or "").split("-")[0]
+                return (0 if lang in ("en","hi","bn") else 1,
+                        1 if "auto-generated" in (t.get("label") or "") else 0)
+            for t in sorted(tracks,key=rank):
+                u=t.get("url") or ""
+                if u.startswith("/"): u=base+u
+                if not u: continue
+                text=_parse_vtt(_fetch(u,timeout=30))
+                if text and len(text)>20:
+                    return text,f"invidious:{t.get('languageCode')}"
+            errs.append(f"{base}:tracks unreadable")
+        except Exception as e:
+            errs.append(f"{base}:{e}")
+    raise RuntimeError("invidious failed: "+"; ".join(errs)[:500])
 def yt_transcript(url):
     vid=_yt_id(url)
     if not vid: return None
     errors=[]
+    try:
+        text,src=yt_invidious(vid); return {"transcript":text,"source":src,"title":None}
+    except Exception as e: errors.append(str(e))
     try:
         text,src=yt_timedtext(vid); return {"transcript":text,"source":src,"title":None}
     except Exception as e: errors.append(str(e))
