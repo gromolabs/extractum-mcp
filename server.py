@@ -60,7 +60,8 @@ _CACHE_STALE = float(os.environ.get("EXTRACTUM_CACHE_STALE_S", "21600"))
 _IG_LOCK = threading.Lock()
 _IG_LAST = [0.0]
 _IG_MIN_INTERVAL = float(os.environ.get("EXTRACTUM_IG_MIN_INTERVAL_S", "1.5"))
-_IG_429_UNTIL = [0.0]  # circuit breaker: after a 429, skip yt-dlp until cooldown
+_IG_429_UNTIL = [0.0]
+_LAST_EMBED_ERR = [None]  # circuit breaker: after a 429, skip yt-dlp until cooldown
 _IG_429_COOLDOWN = float(os.environ.get("EXTRACTUM_IG_429_COOLDOWN_S", "600"))
 
 def _canonical(url):
@@ -92,7 +93,8 @@ def _is_rate_limited(msg):
 def _friendly(e, url=""):
     msg = str(e)
     if _is_rate_limited(msg):
-        return RuntimeError("Instagram is rate-limiting requests right now and every alternate route was tried — please retry in a few minutes.")
+        detail = f" (embed route: {_LAST_EMBED_ERR[0]})" if _LAST_EMBED_ERR[0] else ""
+        return RuntimeError("Instagram is rate-limiting requests right now and every alternate route was tried — please retry in a few minutes." + detail)
     if re.search(r"404|not found|private|unavailable", msg, re.I):
         return RuntimeError("That post could not be found — it may be private, deleted, or the link is incomplete.")
     return RuntimeError("Extraction failed for that link — please retry in a moment.")
@@ -171,15 +173,20 @@ def _ig_embed(url):
     hit = _cache_get(key)
     if hit is not None:
         return hit
-    uas = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+    # Crawler UAs get the data embed; desktop UA gets an empty JS shell
+    # (verified live). Order matters.
+    uas = ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
            "facebookexternalhit/1.1",
-           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36")
+           "Twitterbot/1.0",
+           "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+           "curl/8.0")
     last_err = None
-    for path in (f"/reel/{code}/embed/captioned/", f"/reel/{code}/embed/"):
+    for path in (f"/reel/{code}/embed/captioned/", f"/reel/{code}/embed/",
+                 f"/p/{code}/embed/captioned/"):
         for ua in uas:
             try:
                 req = urllib.request.Request("https://www.instagram.com" + path,
-                                             headers={"User-Agent": ua, "Accept-Language": "en-US"})
+                                             headers={"User-Agent": ua, "Accept-Language": "en-US", "Accept": "text/html"})
                 with urllib.request.urlopen(req, timeout=25) as r:
                     if r.status != 200:
                         last_err = f"HTTP {r.status}"; continue
@@ -194,6 +201,7 @@ def _ig_embed(url):
                 t = t2
             vm = re.search(r'"video_url":"(https:[^"]+\.mp4[^"]*)"', t)
             if not vm:
+                last_err = f"no video_url in {len(s)}B shell"
                 continue
             video_url = _h.unescape(vm.group(1))
             dims = re.search(r'"dimensions":\{"height":(\d+),"width":(\d+)\}', t)
@@ -230,6 +238,7 @@ def _ig_embed(url):
             }
             _cache_put(key, result)
             return copy.deepcopy(result)
+    _LAST_EMBED_ERR[0] = last_err
     return None
 
 def best_thumb(m):
