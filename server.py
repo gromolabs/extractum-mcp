@@ -175,6 +175,40 @@ def captions_text(m):
                         return " ".join(lines), f"caption:{lang}"
     return None, None
 
+def _deepgram_parse(j):
+    alt = j["results"]["channels"][0]["alternatives"][0]
+    text = (alt.get("transcript") or "").strip()
+    if not text:
+        raise RuntimeError("Deepgram returned empty transcript")
+    langs = alt.get("languages") or []
+    return text, "deepgram:nova-3" + (":" + ",".join(langs) if langs else "")
+
+DG_URL = ("https://api.deepgram.com/v1/listen?model=nova-3&language=multi"
+          "&language_hint=en&language_hint=hi&language_hint=bn&smart_format=true")
+
+def deepgram_url(media_url):
+    """Fastest path: Deepgram fetches the platform CDN URL itself.
+    Skips yt-dlp re-extract, local download, ffmpeg mp3 transcode, and upload."""
+    key = os.environ.get("DEEPGRAM_API_KEY")
+    if not key:
+        raise RuntimeError("DEEPGRAM_API_KEY not set")
+    import urllib.request
+    req = urllib.request.Request(DG_URL, data=json.dumps({"url": media_url}).encode(),
+        headers={"Authorization": f"Token {key}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return _deepgram_parse(json.loads(r.read()))
+
+def smallest_progressive(m):
+    """Smallest direct A+V MP4 — audio is what ASR needs, video size is waste."""
+    fmts = [f for f in (m.get("formats") or []) if f.get("url")]
+    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None and f.get("ext") == "mp4"]
+    if unk:
+        return min(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id","")).isdigit() else 99)["url"]
+    av = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")]
+    if av:
+        return min(av, key=lambda f: (f.get("height") or 9999))["url"]
+    return None
+
 def deepgram_asr(audio):
     """Deepgram Nova-3 (Hindi/Bengali/English code-switching) when a key is set.
 
@@ -415,13 +449,38 @@ def get_transcript(url):
     check_url(url)
     if _yt_id(url):
         return yt_transcript(url)
+    t0 = time.time()
     m = meta(url)
     text, source = captions_text(m)
     if text:
         return {"transcript": text, "source": source, "title": m.get("title")}
+    # Fast path: hand Deepgram the smallest direct CDN URL from meta we already
+    # have — no second yt-dlp run, no download, no ffmpeg, no upload.
+    durl = smallest_progressive(m)
+    if durl and os.environ.get("DEEPGRAM_API_KEY"):
+        try:
+            text, source = deepgram_url(durl)
+            return {"transcript": text, "source": source, "title": m.get("title"),
+                    "timing_s": round(time.time() - t0, 2)}
+        except Exception:
+            pass  # signed CDN rejected -> local path below
     with tempfile.TemporaryDirectory() as tmp:
+        if durl:
+            # Direct CDN download + Deepgram bytes: still skips yt-dlp/ffmpeg.
+            try:
+                import urllib.request
+                p = os.path.join(tmp, "a.mp4")
+                req = urllib.request.Request(durl, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=60) as r, open(p, "wb") as fh:
+                    shutil.copyfileobj(r, fh, 1024 * 256)
+                text, source = asr(p)
+                return {"transcript": text, "source": source, "title": m.get("title"),
+                        "timing_s": round(time.time() - t0, 2)}
+            except Exception:
+                pass
         text, source = asr(download_audio(url, tmp))
-    return {"transcript": text, "source": source, "title": m.get("title")}
+    return {"transcript": text, "source": source, "title": m.get("title"),
+            "timing_s": round(time.time() - t0, 2)}
 
 def download_highest_video(url, out_dir=None):
     check_url(url)
