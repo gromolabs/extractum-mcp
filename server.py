@@ -7,7 +7,7 @@ Uses yt-dlp + ffmpeg only (slim free-tier build). Whisper ASR via faster-whisper
 else whisper.cpp binary (EXTRACTUM_WHISPER_CLI / EXTRACTUM_WHISPER_MODEL_FILE).
 Stdlib-only HTTP layer (stateless streamable HTTP): POST /mcp, GET / health.
 """
-import json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
+import copy, json, os, random, re, shutil, subprocess, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 YTDLP = shutil.which("yt-dlp") or os.path.expanduser("~/workspace/whisper-venv/bin/yt-dlp")
@@ -38,11 +38,199 @@ def run(cmd, timeout=600):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     return p.returncode, p.stdout, p.stderr
 
-def meta(url):
-    rc, out, err = run([YTDLP, "-J", "--no-warnings", url], 120)
+# --- Rate-limit resilience (2026-12-23, reel DhQgMXiqssr HTTP 429) ---
+# Root cause: every tool re-ran yt-dlp against Instagram with no cache, no
+# pacing and no alternate route, and download_highest_video ran yt-dlp a
+# SECOND time after meta() failed — doubling requests into a 429 and then
+# surfacing the raw error. Fix layers, in order:
+#   1. Cache: canonical-URL meta cache (15 min fresh; stale-if-error 6 h).
+#   2. Pacing + coalescing: Instagram yt-dlp calls are serialized with a
+#      minimum interval so our own bursts cannot trigger the limit.
+#   3. Alternate official route: /reel/{code}/embed/captioned/ carries
+#      video_url + dimensions + caption + owner and answered 200 while
+#      yt-dlp was 429 (verified live). Honestly labeled at its real
+#      resolution (720x1280 progressive for DhQgMXiqssr), never inflated.
+#   4. Retry/backoff: one jittered retry of yt-dlp via the /p/ URL form
+#      with a different UA, only after alternate routes fail.
+#   5. Friendly error: raw 429/yt-dlp text never reaches the user.
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL = float(os.environ.get("EXTRACTUM_CACHE_TTL_S", "900"))
+_CACHE_STALE = float(os.environ.get("EXTRACTUM_CACHE_STALE_S", "21600"))
+_IG_LOCK = threading.Lock()
+_IG_LAST = [0.0]
+_IG_MIN_INTERVAL = float(os.environ.get("EXTRACTUM_IG_MIN_INTERVAL_S", "1.5"))
+_IG_429_UNTIL = [0.0]  # circuit breaker: after a 429, skip yt-dlp until cooldown
+_IG_429_COOLDOWN = float(os.environ.get("EXTRACTUM_IG_429_COOLDOWN_S", "600"))
+
+def _canonical(url):
+    m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url or "")
+    if m:
+        return f"https://www.instagram.com/reel/{m.group(1)}/"
+    return (url or "").split("?")[0].rstrip("/") + "/"
+
+def _cache_get(key, stale=False):
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if not hit:
+            return None
+        age = time.time() - hit[0]
+        if age < _CACHE_TTL or (stale and age < _CACHE_STALE):
+            return copy.deepcopy(hit[1])
+    return None
+
+def _cache_put(key, value):
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), copy.deepcopy(value))
+        if len(_CACHE) > 200:  # bound memory on free tier
+            for k in sorted(_CACHE, key=lambda k: _CACHE[k][0])[:50]:
+                _CACHE.pop(k, None)
+
+def _is_rate_limited(msg):
+    return bool(re.search(r"429|Too Many Requests|rate.?limit|Please wait a few minutes|401|403|login required", msg or "", re.I))
+
+def _friendly(e, url=""):
+    msg = str(e)
+    if _is_rate_limited(msg):
+        return RuntimeError("Instagram is rate-limiting requests right now and every alternate route was tried — please retry in a few minutes.")
+    if re.search(r"404|not found|private|unavailable", msg, re.I):
+        return RuntimeError("That post could not be found — it may be private, deleted, or the link is incomplete.")
+    return RuntimeError("Extraction failed for that link — please retry in a moment.")
+
+def _ytdlp_meta_once(url, extra=()):
+    rc, out, err = run([YTDLP, "-J", "--no-warnings", "--sleep-requests", "0.5",
+                        "--extractor-retries", "1", *extra, url], 120)
     if rc != 0:
         raise RuntimeError(f"yt-dlp failed: {err.strip()[-500:]}")
     return json.loads(out)
+
+def meta(url, _retry=True):
+    key = "meta:" + _canonical(url)
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    is_ig = "instagram.com" in (url or "")
+    if is_ig and time.time() < _IG_429_UNTIL[0]:
+        stale = _cache_get(key, stale=True)
+        if stale is not None:
+            return stale
+        raise RuntimeError("HTTP Error 429: Too Many Requests (circuit breaker open)")
+    try:
+        if is_ig:
+            with _IG_LOCK:  # serialize + pace Instagram extractor calls
+                wait = _IG_MIN_INTERVAL - (time.time() - _IG_LAST[0])
+                if wait > 0:
+                    time.sleep(wait)
+                try:
+                    m = _ytdlp_meta_once(_canonical(url))
+                finally:
+                    _IG_LAST[0] = time.time()
+        else:
+            m = _ytdlp_meta_once(url)
+    except Exception as e:
+        if is_ig:
+            # Any extractor failure opens the breaker: 10 min for a real
+            # 429, 2 min otherwise — repeat calls go straight to embed/cache
+            # instead of re-hammering Instagram.
+            _IG_429_UNTIL[0] = time.time() + (_IG_429_COOLDOWN if _is_rate_limited(str(e)) else 120)
+        stale = _cache_get(key, stale=True)
+        if stale is not None:
+            return stale  # stale-if-error: a saved resolve beats a 429
+        if is_ig and _retry and _is_rate_limited(str(e)):
+            # Alternate routes are tried by callers first; this jittered
+            # backoff retry via the /p/ form + different UA is the last
+            # yt-dlp attempt, not a hammer loop.
+            time.sleep(2.0 + random.uniform(0, 2.0))
+            code = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+            alt = f"https://www.instagram.com/p/{code.group(1)}/" if code else url
+            with _IG_LOCK:
+                try:
+                    m = _ytdlp_meta_once(alt, ("--user-agent",
+                        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"))
+                finally:
+                    _IG_LAST[0] = time.time()
+        else:
+            raise
+    _cache_put(key, m)
+    return m
+
+def _ig_embed(url):
+    """Official Instagram embed route — the 429-proof alternate.
+
+    GET /reel/{code}/embed/captioned/ embeds escaped JSON with video_url
+    (progressive MP4, video+sound), dimensions, video_duration, owner and
+    caption. Verified 200 with real media while yt-dlp got HTTP 429 on
+    DhQgMXiqssr (2026-12-23). Returns extract_link-shaped dict or None.
+    Quality is reported at the embed's true dimensions, never inflated."""
+    import html as _h, urllib.request
+    code_m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url or "")
+    if not code_m:
+        return None
+    code = code_m.group(1)
+    key = "embed:" + code
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    uas = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+           "facebookexternalhit/1.1",
+           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36")
+    last_err = None
+    for path in (f"/reel/{code}/embed/captioned/", f"/reel/{code}/embed/"):
+        for ua in uas:
+            try:
+                req = urllib.request.Request("https://www.instagram.com" + path,
+                                             headers={"User-Agent": ua, "Accept-Language": "en-US"})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    if r.status != 200:
+                        last_err = f"HTTP {r.status}"; continue
+                    s = r.read().decode("utf-8", "ignore")
+            except Exception as e:
+                last_err = str(e); continue
+            t = s
+            for _ in range(4):  # peel \\" and \\/ escaping layers
+                t2 = t.replace('\\"', '"').replace("\\/", "/")
+                if t2 == t:
+                    break
+                t = t2
+            vm = re.search(r'"video_url":"(https:[^"]+\.mp4[^"]*)"', t)
+            if not vm:
+                continue
+            video_url = _h.unescape(vm.group(1))
+            dims = re.search(r'"dimensions":\{"height":(\d+),"width":(\d+)\}', t)
+            hgt, wid = (int(dims.group(1)), int(dims.group(2))) if dims else (None, None)
+            dur = re.search(r'"video_duration":([\d.]+)', t)
+            cap = re.search(r'"edge_media_to_caption":\{"edges":\[\{"node":\{"text":"((?:[^"\\]|\\.)*)"', t)
+            caption = None
+            if cap:
+                try:
+                    caption = json.loads('"' + cap.group(1) + '"')
+                except Exception:
+                    caption = cap.group(1)
+            owner = re.search(r'"owner":\{"id":"\d+","username":"([\w.]+)"', t)
+            thumb = re.search(r'"(?:display_url|thumbnail_src)":"(https:[^"]+)"', t)
+            thumb_url = _h.unescape(thumb.group(1)) if thumb else None
+            result = {
+                "title": (caption.split("\n")[0][:90] if caption else f"Instagram reel by @{owner.group(1)}" if owner else "Instagram reel"),
+                "author": owner.group(1) if owner else None,
+                "caption": caption,
+                "duration_s": float(dur.group(1)) if dur else None,
+                "download_url": video_url,
+                "highest_thumbnail": thumb_url,
+                "highest_video": {"format_id": "embed-progressive", "width": wid, "height": hgt,
+                                  "ext": "mp4", "fps": None, "filesize": None,
+                                  "url": video_url, "has_audio": True},
+                "images": ([{"url": thumb_url, "width": wid, "height": hgt}] if thumb_url else []),
+                "image_count": 1 if thumb_url else 0,
+                "webpage_url": f"https://www.instagram.com/reel/{code}/",
+                "source_route": "instagram-embed",
+                "note": (f"Instagram rate-limited the highest-quality route; this is the official embed "
+                         f"progressive MP4 with sound at its true {wid}x{hgt} resolution. "
+                         f"Retry later for the highest DASH quality." if wid else
+                         "Official Instagram embed progressive MP4 with sound (highest route rate-limited)."),
+            }
+            _cache_put(key, result)
+            return copy.deepcopy(result)
+    return None
 
 def best_thumb(m):
     thumbs = m.get("thumbnails") or []
@@ -133,7 +321,16 @@ def _ig_post(url):
             "webpage_url": f"https://www.instagram.com/p/{code}/"}
 
 def get_images(url):
-    check_url(url); ig = _ig_post(url)
+    check_url(url)
+    try:
+        ig = _ig_post(url)
+    except Exception:
+        ig = None
+    if not ig:
+        emb = _ig_embed(url)
+        if emb:
+            return {"images": emb["images"], "image_count": emb["image_count"],
+                    "caption": emb["caption"], "author": emb["author"], "note": emb["note"]}
     if ig: return {"images": ig["images"], "image_count": ig["image_count"],
                    "caption": ig["caption"], "author": ig["author"], "note": ig["note"]}
     m = meta(url)
@@ -144,11 +341,18 @@ def get_images(url):
 def extract_link(url):
     check_url(url)
     try:
-        m = meta(url)
+        m = meta(url, _retry=False)
     except Exception as e:
+        # Alternate routes BEFORE any backoff retry: embed (video+sound),
+        # then og/cover post, then one jittered yt-dlp retry inside meta().
+        emb = _ig_embed(url)
+        if emb: return emb
         ig = _ig_post(url)
         if ig: return ig
-        raise
+        try:
+            m = meta(url)  # backoff retry path
+        except Exception as e2:
+            raise _friendly(e2, url)
     imgs = _images_from_meta(m)
     durl, _df = direct_progressive(m)
     return {"title": m.get("title"), "author": m.get("uploader") or m.get("channel"),
@@ -450,7 +654,29 @@ def get_transcript(url):
     if _yt_id(url):
         return yt_transcript(url)
     t0 = time.time()
-    m = meta(url)
+    try:
+        m = meta(url, _retry=False)
+    except Exception as e:
+        emb = _ig_embed(url)
+        if not emb:
+            raise _friendly(e, url)
+        durl = emb["download_url"]
+        if os.environ.get("DEEPGRAM_API_KEY"):
+            try:
+                text, source = deepgram_url(durl)
+                return {"transcript": text, "source": source, "title": emb["title"],
+                        "timing_s": round(time.time() - t0, 2)}
+            except Exception:
+                pass
+        with tempfile.TemporaryDirectory() as tmp:
+            import urllib.request
+            pth = os.path.join(tmp, "a.mp4")
+            req = urllib.request.Request(durl, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(pth, "wb") as fh:
+                shutil.copyfileobj(r, fh, 1024 * 256)
+            text, source = asr(pth)
+        return {"transcript": text, "source": source, "title": emb["title"],
+                "timing_s": round(time.time() - t0, 2)}
     text, source = captions_text(m)
     if text:
         return {"transcript": text, "source": source, "title": m.get("title")}
@@ -486,18 +712,35 @@ def download_highest_video(url, out_dir=None):
     check_url(url)
     if not out_dir:
         try:
-            m = meta(url); durl, df = direct_progressive(m)
+            m = meta(url, _retry=False); durl, df = direct_progressive(m)
             if durl:
                 bv = best_video(m) or {}
                 return {"download_url": durl, "direct_url": durl, "source": "platform CDN direct (video+sound)",
                         "width": bv.get("width"), "height": bv.get("height"), "title": m.get("title")}
         except Exception:
-            pass
+            # 429 path: official embed route instead of re-hammering yt-dlp
+            # (the old code ran yt-dlp again here and surfaced raw 429).
+            emb = _ig_embed(url)
+            if emb:
+                hv = emb["highest_video"]
+                return {"download_url": emb["download_url"], "direct_url": emb["download_url"],
+                        "source": "Instagram embed CDN direct (video+sound)",
+                        "width": hv["width"], "height": hv["height"], "title": emb["title"],
+                        "duration_s": emb["duration_s"], "note": emb["note"]}
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
     rc, out, err = run([YTDLP, "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-                        "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", url], 1800)
+                        "--sleep-requests", "0.5", "--extractor-retries", "1",
+                        "--retry-sleep", "exp=2:20",
+                        "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 1800)
     if rc != 0:
-        raise RuntimeError(f"download failed: {err.strip()[-500:]}")
+        emb = _ig_embed(url)
+        if emb and not out_dir:
+            hv = emb["highest_video"]
+            return {"download_url": emb["download_url"], "direct_url": emb["download_url"],
+                    "source": "Instagram embed CDN direct (video+sound)",
+                    "width": hv["width"], "height": hv["height"], "title": emb["title"],
+                    "duration_s": emb["duration_s"], "note": emb["note"]}
+        raise _friendly(RuntimeError(err.strip()[-500:]), url)
     path = out.strip().splitlines()[-1]
     sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
@@ -506,9 +749,23 @@ def download_mp3(url, out_dir=None):
     check_url(url)
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
     rc, out, err = run([YTDLP, "-x", "--audio-format", "mp3",
-                        "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", url], 900)
+                        "--sleep-requests", "0.5", "--extractor-retries", "1",
+                        "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 900)
     if rc != 0:
-        raise RuntimeError(f"mp3 failed: {err.strip()[-500:]}")
+        emb = _ig_embed(url)
+        if not emb:
+            raise _friendly(RuntimeError(err.strip()[-500:]), url)
+        import urllib.request
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "a.mp4")
+            req = urllib.request.Request(emb["download_url"], headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=180) as r, open(src, "wb") as fh:
+                shutil.copyfileobj(r, fh, 1024 * 256)
+            dst = os.path.join(d, "audio.mp3")
+            rc2, _o, err2 = run([FFMPEG, "-y", "-i", src, "-vn", "-codec:a", "libmp3lame", "-q:a", "2", dst], 600)
+            if rc2 != 0:
+                raise _friendly(RuntimeError(err2.strip()[-300:]), url)
+            out = dst
     path = out.strip().splitlines()[-1]
     sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
