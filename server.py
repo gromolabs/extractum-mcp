@@ -175,7 +175,37 @@ def captions_text(m):
                         return " ".join(lines), f"caption:{lang}"
     return None, None
 
+def deepgram_asr(audio):
+    """Deepgram Nova-3 (Hindi/Bengali/English code-switching) when a key is set.
+
+    Free $200 credit, no card / no student verification at signup (checked
+    2026-12-22). Key lives only in the DEEPGRAM_API_KEY env var on the host;
+    without it this raises and local Whisper below runs unchanged.
+    """
+    key = os.environ.get("DEEPGRAM_API_KEY")
+    if not key:
+        raise RuntimeError("DEEPGRAM_API_KEY not set")
+    import urllib.request
+    with open(audio, "rb") as f:
+        data = f.read()
+    url = ("https://api.deepgram.com/v1/listen?model=nova-3&language=multi"
+           "&language_hint=en&language_hint=hi&language_hint=bn&smart_format=true")
+    req = urllib.request.Request(url, data=data, headers={
+        "Authorization": f"Token {key}", "Content-Type": "audio/mpeg"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        j = json.loads(r.read())
+    alt = j["results"]["channels"][0]["alternatives"][0]
+    text = (alt.get("transcript") or "").strip()
+    if not text:
+        raise RuntimeError("Deepgram returned empty transcript")
+    langs = alt.get("languages") or []
+    return text, "deepgram:nova-3" + (":" + ",".join(langs) if langs else "")
+
 def asr(audio):
+    try:
+        return deepgram_asr(audio)
+    except Exception:
+        pass
     try:
         from faster_whisper import WhisperModel
         model = WhisperModel(os.environ.get("EXTRACTUM_WHISPER_MODEL", "base"), device="cpu", compute_type="int8")
