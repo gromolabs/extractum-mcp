@@ -48,8 +48,9 @@ def run(cmd, timeout=600):
 #      minimum interval so our own bursts cannot trigger the limit.
 #   3. Alternate official route: /reel/{code}/embed/captioned/ carries
 #      video_url + dimensions + caption + owner and answered 200 while
-#      yt-dlp was 429 (verified live). Honestly labeled at its real
-#      resolution (720x1280 progressive for DhQgMXiqssr), never inflated.
+#      yt-dlp was 429 (verified live). The page dimensions are the SOURCE
+#      post's, not the embed file's (measured 2026-12-30: file 720x1280,
+#      page claimed 1080x1920) — file dims are reported unknown, never inflated.
 #   4. Retry/backoff: one jittered retry of yt-dlp via the /p/ URL form
 #      with a different UA, only after alternate routes fail.
 #   5. Friendly error: raw 429/yt-dlp text never reaches the user.
@@ -163,7 +164,8 @@ def _ig_embed(url):
     (progressive MP4, video+sound), dimensions, video_duration, owner and
     caption. Verified 200 with real media while yt-dlp got HTTP 429 on
     DhQgMXiqssr (2026-12-23). Returns extract_link-shaped dict or None.
-    Quality is reported at the embed's true dimensions, never inflated."""
+    Page dimensions are source dims, not file dims (measured 2026-12-30);
+    file width/height are reported as None, source dims separately."""
     import html as _h, urllib.request
     code_m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url or "")
     if not code_m:
@@ -224,17 +226,23 @@ def _ig_embed(url):
                 "duration_s": float(dur.group(1)) if dur else None,
                 "download_url": video_url,
                 "highest_thumbnail": thumb_url,
-                "highest_video": {"format_id": "embed-progressive", "width": wid, "height": hgt,
+                # dimensions in the embed page are the SOURCE post dimensions,
+                # not the embed MP4's: measured 2026-12-30 (reel DhjMsVXvbM0)
+                # the embed/progressive file was 720x1280 while the page
+                # claimed 1080x1920. Never report source dims as file dims.
+                "highest_video": {"format_id": "embed-progressive", "width": None, "height": None,
+                                  "source_width": wid, "source_height": hgt,
                                   "ext": "mp4", "fps": None, "filesize": None,
                                   "url": video_url, "has_audio": True},
                 "images": ([{"url": thumb_url, "width": wid, "height": hgt}] if thumb_url else []),
                 "image_count": 1 if thumb_url else 0,
                 "webpage_url": f"https://www.instagram.com/reel/{code}/",
                 "source_route": "instagram-embed",
-                "note": (f"Instagram rate-limited the highest-quality route; this is the official embed "
-                         f"progressive MP4 with sound at its true {wid}x{hgt} resolution. "
-                         f"Retry later for the highest DASH quality." if wid else
-                         "Official Instagram embed progressive MP4 with sound (highest route rate-limited)."),
+                "note": ("Instagram rate-limited the highest-quality route; this is the official embed "
+                         "progressive MP4 with sound. Its file resolution is NOT verified here and is "
+                         "typically below the source dimensions"
+                         + (f" ({wid}x{hgt})" if wid else "")
+                         + ". Retry later for the highest DASH quality."),
             }
             _cache_put(key, result)
             return copy.deepcopy(result)
@@ -358,18 +366,32 @@ def extract_link(url):
         if emb: return emb
         ig = _ig_post(url)
         if ig: return ig
+        yt = yt_alt_extract(url)  # YouTube: oEmbed + Invidious (datacenter-IP block)
+        if yt: return yt
         try:
             m = meta(url)  # backoff retry path
         except Exception as e2:
             raise _friendly(e2, url)
     imgs = _images_from_meta(m)
-    durl, _df = direct_progressive(m)
-    return {"title": m.get("title"), "author": m.get("uploader") or m.get("channel"),
+    durl, df = direct_progressive(m)
+    bv = best_video(m)
+    # download_url is the progressive (video+sound) file; highest_video may be
+    # a higher DASH video-only format. Report each at its own dimensions —
+    # measured 2026-12-30: progressive 720x1280 was claimed as 1080x1920.
+    result = {"title": m.get("title"), "author": m.get("uploader") or m.get("channel"),
             "caption": m.get("description"), "duration_s": m.get("duration"),
             "download_url": durl,
-            "highest_thumbnail": best_thumb(m), "highest_video": best_video(m),
+            "download_video": ({"format_id": df.get("format_id"), "width": df.get("width"),
+                                "height": df.get("height"), "has_audio": True} if df else None),
+            "highest_thumbnail": best_thumb(m), "highest_video": bv,
             "images": imgs, "image_count": len(imgs),
             "webpage_url": m.get("webpage_url") or url}
+    if durl and bv and (df.get("height") or 0) < (bv.get("height") or 0):
+        result["note"] = ("download_url is the highest progressive file with sound "
+                          f"({df.get('width')}x{df.get('height')}); a higher "
+                          f"{bv.get('width')}x{bv.get('height')} DASH format exists — "
+                          "use download_highest_video for that quality with sound.")
+    return result
 
 def captions_text(m):
     for src in ("subtitles", "automatic_captions"):
@@ -658,6 +680,91 @@ def yt_transcript(url):
         except Exception as e: errors.append(f"yt-dlp-{client}:{e}")
     raise RuntimeError("YouTube transcript blocked all routes: "+" | ".join(errors)[:900])
 
+def _invidious_bases():
+    bases = []
+    try:
+        data = json.loads(_fetch("https://api.invidious.io/instances.json", timeout=15))
+        for _name, info in data:
+            if isinstance(info, dict) and info.get("api") and info.get("type") == "https" and info.get("uri"):
+                bases.append(info["uri"].rstrip("/"))
+    except Exception:
+        pass
+    if "https://yt.chocolatemoo53.com" not in bases:
+        bases.append("https://yt.chocolatemoo53.com")
+    return bases
+
+def _res_dims(s):
+    m = re.match(r"(\d+)x(\d+)", s or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+def yt_alt_extract(url):
+    """YouTube alternate route when yt-dlp meta is blocked (Render datacenter
+    IP, LOGIN_REQUIRED — measured 26-27 Dec 2026 on two links): oEmbed for
+    title/author/thumbnail + Invidious /api/v1/videos/{id} formatStreams
+    (progressive video+sound, usually <=720p) and adaptiveFormats (highest).
+    Every format is labelled at its own true resolution, never inflated.
+    Returns extract_link-shaped dict or None."""
+    vid = _yt_id(url)
+    if not vid:
+        return None
+    title = author = thumb = None
+    try:
+        oe = json.loads(_fetch("https://www.youtube.com/oembed?format=json&url="
+                               + urllib.parse.quote(url, safe=""), timeout=15))
+        title, author, thumb = oe.get("title"), oe.get("author_name"), oe.get("thumbnail_url")
+    except Exception:
+        pass
+    for base in _invidious_bases()[:6]:
+        try:
+            j = json.loads(_fetch(f"{base}/api/v1/videos/{vid}", timeout=20))
+        except Exception:
+            continue
+        prog = []
+        for f in j.get("formatStreams") or []:
+            if not f.get("url"):
+                continue
+            w, h = _res_dims(f.get("resolution"))
+            if h is None:
+                q = re.match(r"(\d+)p", f.get("qualityLabel") or "")
+                h = int(q.group(1)) if q else None
+            prog.append({"format_id": str(f.get("itag")), "width": w, "height": h,
+                         "ext": (f.get("container") or "mp4"), "url": f["url"], "has_audio": True})
+        if not prog:
+            continue
+        best_prog = max(prog, key=lambda f: f.get("height") or 0)
+        adapt = []
+        for f in j.get("adaptiveFormats") or []:
+            if not f.get("url") or not (f.get("type") or "").startswith("video/"):
+                continue
+            w, h = _res_dims(f.get("resolution"))
+            adapt.append({"format_id": str(f.get("itag")), "width": w, "height": h,
+                          "ext": (f.get("container") or "mp4"), "url": f["url"], "has_audio": False})
+        highest = max(adapt, key=lambda f: f.get("height") or 0) if adapt else best_prog
+        thumbs = j.get("videoThumbnails") or []
+        if thumbs and not thumb:
+            thumb = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0)).get("url")
+        return {"title": title or j.get("title"), "author": author or j.get("author"),
+                "caption": j.get("description"), "duration_s": j.get("lengthSeconds"),
+                "download_url": best_prog["url"], "download_video": best_prog,
+                "highest_thumbnail": thumb, "highest_video": highest,
+                "images": ([{"url": thumb}] if thumb else []),
+                "image_count": 1 if thumb else 0,
+                "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+                "source_route": "youtube-invidious",
+                "note": ("yt-dlp route blocked; download_url is the highest progressive "
+                         f"file with sound via Invidious ({best_prog.get('width')}x{best_prog.get('height')}). "
+                         + (f"A higher {highest.get('width')}x{highest.get('height')} adaptive format exists "
+                            "but needs a merge route." if (highest.get("height") or 0) > (best_prog.get("height") or 0) else ""))}
+    if title:
+        return {"title": title, "author": author, "caption": None, "duration_s": None,
+                "download_url": None, "download_video": None, "highest_thumbnail": thumb,
+                "highest_video": None, "images": ([{"url": thumb}] if thumb else []),
+                "image_count": 1 if thumb else 0,
+                "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+                "source_route": "youtube-oembed",
+                "note": "Only oEmbed metadata reachable; no downloadable format route answered."}
+    return None
+
 def get_transcript(url):
     check_url(url)
     if _yt_id(url):
@@ -717,6 +824,24 @@ def get_transcript(url):
     return {"transcript": text, "source": source, "title": m.get("title"),
             "timing_s": round(time.time() - t0, 2)}
 
+def _printed_path(out, d, since):
+    """File yt-dlp actually wrote: last printed line that is a real file,
+    else newest file in d created by this run, else None. Guards the raw
+    'list index out of range' crash measured 26-27 Dec 2026 when yt-dlp
+    exited 0 with empty stdout on YouTube links."""
+    for line in reversed((out or "").strip().splitlines()):
+        line = line.strip()
+        if line and os.path.isfile(line):
+            return line
+    try:
+        cands = [os.path.join(d, n) for n in os.listdir(d)]
+        cands = [p for p in cands if os.path.isfile(p) and os.path.getmtime(p) >= since - 2]
+        if cands:
+            return max(cands, key=os.path.getmtime)
+    except Exception:
+        pass
+    return None
+
 def download_highest_video(url, out_dir=None):
     check_url(url)
     if not out_dir:
@@ -724,8 +849,15 @@ def download_highest_video(url, out_dir=None):
             m = meta(url, _retry=False); durl, df = direct_progressive(m)
             if durl:
                 bv = best_video(m) or {}
-                return {"download_url": durl, "direct_url": durl, "source": "platform CDN direct (video+sound)",
-                        "width": bv.get("width"), "height": bv.get("height"), "title": m.get("title")}
+                # Shortcut only when the progressive file IS the highest.
+                # Measured 2026-12-30 (reel DhjMsVXvbM0): progressive was
+                # 720x1280, a 1080x1920 DASH format existed, and the old
+                # code returned the 720 file claiming 1080. When a higher
+                # format exists (or progressive height is unknown), fall
+                # through to the merge download for true highest quality.
+                if df.get("height") and df["height"] >= (bv.get("height") or 0):
+                    return {"download_url": durl, "direct_url": durl, "source": "platform CDN direct (video+sound)",
+                            "width": df.get("width"), "height": df.get("height"), "title": m.get("title")}
         except Exception:
             # 429 path: official embed route instead of re-hammering yt-dlp
             # (the old code ran yt-dlp again here and surfaced raw 429).
@@ -734,29 +866,43 @@ def download_highest_video(url, out_dir=None):
                 hv = emb["highest_video"]
                 return {"download_url": emb["download_url"], "direct_url": emb["download_url"],
                         "source": "Instagram embed CDN direct (video+sound)",
-                        "width": hv["width"], "height": hv["height"], "title": emb["title"],
+                        "width": hv["width"], "height": hv["height"],
+                        "source_width": hv.get("source_width"), "source_height": hv.get("source_height"),
+                        "title": emb["title"],
                         "duration_s": emb["duration_s"], "note": emb["note"]}
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
+    since = time.time()
     rc, out, err = run([YTDLP, "-f", "bv*+ba/b", "--merge-output-format", "mp4",
                         "--sleep-requests", "0.5", "--extractor-retries", "1",
                         "--retry-sleep", "exp=2:20",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 1800)
-    if rc != 0:
+    path = _printed_path(out, d, since) if rc == 0 else None
+    if rc != 0 or not path:
         emb = _ig_embed(url)
         if emb and not out_dir:
             hv = emb["highest_video"]
             return {"download_url": emb["download_url"], "direct_url": emb["download_url"],
                     "source": "Instagram embed CDN direct (video+sound)",
-                    "width": hv["width"], "height": hv["height"], "title": emb["title"],
+                    "width": hv["width"], "height": hv["height"],
+                    "source_width": hv.get("source_width"), "source_height": hv.get("source_height"),
+                    "title": emb["title"],
                     "duration_s": emb["duration_s"], "note": emb["note"]}
-        raise _friendly(RuntimeError(err.strip()[-500:]), url)
-    path = out.strip().splitlines()[-1]
+        yt = yt_alt_extract(url) if not out_dir else None
+        if yt and yt.get("download_url"):
+            dv = yt["download_video"] or {}
+            return {"download_url": yt["download_url"], "direct_url": yt["download_url"],
+                    "source": "YouTube via Invidious progressive (video+sound)",
+                    "width": dv.get("width"), "height": dv.get("height"),
+                    "title": yt["title"], "duration_s": yt.get("duration_s"),
+                    "note": yt["note"]}
+        raise _friendly(RuntimeError((err or "").strip()[-500:] or "yt-dlp produced no file"), url)
     sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
 
 def download_mp3(url, out_dir=None):
     check_url(url)
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
+    since = time.time()
     rc, out, err = run([YTDLP, "-x", "--audio-format", "mp3",
                         "--sleep-requests", "0.5", "--extractor-retries", "1",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 900)
@@ -775,7 +921,9 @@ def download_mp3(url, out_dir=None):
             if rc2 != 0:
                 raise _friendly(RuntimeError(err2.strip()[-300:]), url)
             out = dst
-    path = out.strip().splitlines()[-1]
+    path = _printed_path(out, d, since)
+    if not path:
+        raise _friendly(RuntimeError("yt-dlp produced no file"), url)
     sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
 
