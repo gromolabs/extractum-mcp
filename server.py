@@ -695,7 +695,19 @@ def _invidious_bases():
 
 def _res_dims(s):
     m = re.match(r"(\d+)x(\d+)", s or "")
-    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    # Invidious adaptiveFormats use resolution="1080p" (measured 2026-12-30),
+    # not WxH — height only, width honestly unknown.
+    m = re.match(r"(\d+)p", s or "")
+    return (None, int(m.group(1))) if m else (None, None)
+
+def _fmt_height(f):
+    _w, h = _res_dims(f.get("resolution"))
+    if h is None:
+        q = re.match(r"(\d+)p", f.get("qualityLabel") or "")
+        h = int(q.group(1)) if q else None
+    return h
 
 def yt_alt_extract(url):
     """YouTube alternate route when yt-dlp meta is blocked (Render datacenter
@@ -723,38 +735,53 @@ def yt_alt_extract(url):
         for f in j.get("formatStreams") or []:
             if not f.get("url"):
                 continue
-            w, h = _res_dims(f.get("resolution"))
-            if h is None:
-                q = re.match(r"(\d+)p", f.get("qualityLabel") or "")
-                h = int(q.group(1)) if q else None
-            prog.append({"format_id": str(f.get("itag")), "width": w, "height": h,
+            w, _h = _res_dims(f.get("resolution"))
+            prog.append({"format_id": str(f.get("itag")), "width": w, "height": _fmt_height(f),
                          "ext": (f.get("container") or "mp4"), "url": f["url"], "has_audio": True})
-        if not prog:
-            continue
-        best_prog = max(prog, key=lambda f: f.get("height") or 0)
-        adapt = []
+        adapt, audios = [], []
         for f in j.get("adaptiveFormats") or []:
-            if not f.get("url") or not (f.get("type") or "").startswith("video/"):
+            if not f.get("url"):
                 continue
-            w, h = _res_dims(f.get("resolution"))
-            adapt.append({"format_id": str(f.get("itag")), "width": w, "height": h,
-                          "ext": (f.get("container") or "mp4"), "url": f["url"], "has_audio": False})
+            w, _h = _res_dims(f.get("resolution"))
+            entry = {"format_id": str(f.get("itag")), "width": w, "height": _fmt_height(f),
+                     "ext": (f.get("container") or "mp4"), "url": f["url"],
+                     "type": f.get("type"), "clen": int(f["clen"]) if str(f.get("clen") or "").isdigit() else None}
+            if (f.get("type") or "").startswith("video/"):
+                entry["has_audio"] = False; adapt.append(entry)
+            elif (f.get("type") or "").startswith("audio/"):
+                entry["has_audio"] = True; audios.append(entry)
+        # Measured 2026-12-30: the one API-enabled Invidious instance returns
+        # ZERO progressive formatStreams, only adaptiveFormats — requiring
+        # prog discarded the whole route. Adaptive-only is still usable:
+        # extract reports it honestly, download merges video+audio.
+        if not prog and not adapt:
+            continue
+        best_prog = max(prog, key=lambda f: f.get("height") or 0) if prog else None
         highest = max(adapt, key=lambda f: f.get("height") or 0) if adapt else best_prog
+        best_audio = max(audios, key=lambda f: f.get("clen") or 0) if audios else None
         thumbs = j.get("videoThumbnails") or []
         if thumbs and not thumb:
             thumb = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0)).get("url")
+        if best_prog:
+            note = ("yt-dlp route blocked; download_url is the highest progressive "
+                    f"file with sound via Invidious (height {best_prog.get('height')}p). "
+                    + (f"A higher {highest.get('height')}p adaptive format exists; "
+                       "use download_highest_video for the merged file."
+                       if (highest.get("height") or 0) > (best_prog.get("height") or 0) else ""))
+        else:
+            note = ("yt-dlp route blocked; no progressive file via Invidious, only adaptive "
+                    f"formats (highest {highest.get('height')}p video-only). "
+                    "Use download_highest_video for the merged video+sound file.")
         return {"title": title or j.get("title"), "author": author or j.get("author"),
                 "caption": j.get("description"), "duration_s": j.get("lengthSeconds"),
-                "download_url": best_prog["url"], "download_video": best_prog,
+                "download_url": best_prog["url"] if best_prog else None,
+                "download_video": best_prog,
                 "highest_thumbnail": thumb, "highest_video": highest,
+                "adaptive_video": adapt, "adaptive_audio": best_audio,
                 "images": ([{"url": thumb}] if thumb else []),
                 "image_count": 1 if thumb else 0,
                 "webpage_url": f"https://www.youtube.com/watch?v={vid}",
-                "source_route": "youtube-invidious",
-                "note": ("yt-dlp route blocked; download_url is the highest progressive "
-                         f"file with sound via Invidious ({best_prog.get('width')}x{best_prog.get('height')}). "
-                         + (f"A higher {highest.get('width')}x{highest.get('height')} adaptive format exists "
-                            "but needs a merge route." if (highest.get("height") or 0) > (best_prog.get("height") or 0) else ""))}
+                "source_route": "youtube-invidious", "note": note}
     if title:
         return {"title": title, "author": author, "caption": None, "duration_s": None,
                 "download_url": None, "download_video": None, "highest_thumbnail": thumb,
@@ -895,6 +922,32 @@ def download_highest_video(url, out_dir=None):
                     "width": dv.get("width"), "height": dv.get("height"),
                     "title": yt["title"], "duration_s": yt.get("duration_s"),
                     "note": yt["note"]}
+        if yt and yt.get("adaptive_video") and yt.get("adaptive_audio"):
+            # Merge adaptive video+audio server-side (stream copy). Cap at
+            # 1080p mp4 on this free server; higher formats are reported in
+            # the note, never silently substituted as "highest".
+            cands = [f for f in yt["adaptive_video"] if (f.get("height") or 0) <= 1080]
+            cands.sort(key=lambda f: ((f.get("height") or 0),
+                                      1 if (f.get("type") or "").startswith("video/mp4") else 0))
+            vf = cands[-1] if cands else None
+            af = yt["adaptive_audio"]
+            if vf:
+                dst = os.path.join(d, "youtube-merged.mp4")
+                rc2, _o2, err2 = run([FFMPEG, "-y", "-i", vf["url"], "-i", af["url"],
+                                      "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                                      "-movflags", "+faststart", dst], 1200)
+                if rc2 == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                    hv = yt.get("highest_video") or {}
+                    cap = (f" Highest format is {hv.get('height')}p; merged file is "
+                           f"{vf.get('height')}p (1080p cap on this free server)."
+                           if (hv.get("height") or 0) > (vf.get("height") or 0) else "")
+                    return {"download_url": public_file_url(dst),
+                            "bytes": os.path.getsize(dst),
+                            "source": "YouTube via Invidious adaptive merge (video+sound)",
+                            "width": vf.get("width"), "height": vf.get("height"),
+                            "title": yt["title"], "duration_s": yt.get("duration_s"),
+                            "note": "Merged adaptive video+audio with sound." + cap +
+                                    " Public download link, expires in 24 hours."}
         raise _friendly(RuntimeError((err or "").strip()[-500:] or "yt-dlp produced no file"), url)
     sz=os.path.getsize(path); return {"download_url": public_file_url(path), "bytes": sz,
             "note": "Public download link, expires in 24 hours."}
