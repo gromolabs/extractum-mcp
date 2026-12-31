@@ -551,7 +551,7 @@ def download_audio(url, tmp):
     """
     dst = os.path.join(tmp, "a.mp3")
     errs = []
-    for selector in ("ba[acodec!=none]/b[acodec!=none]", None):
+    for selector in ("ba[acodec!=none]/b[acodec!=none]/b[ext=mp4]", None):
         cmd = [YTDLP, "-x", "--audio-format", "mp3",
                "--sleep-requests", "0.5", "--extractor-retries", "1",
                "-o", os.path.join(tmp, "a.%(ext)s"), _canonical(url)]
@@ -1051,7 +1051,7 @@ def download_mp3(url, out_dir=None):
     # a video-only DASH format and die in ffprobe (measured 2026-12-31).
     # If no audio-bearing format exists, rc != 0 and the embed route below
     # (progressive video+sound) takes over.
-    rc, out, err = run([YTDLP, "-f", "ba[acodec!=none]/b[acodec!=none]",
+    rc, out, err = run([YTDLP, "-f", "ba[acodec!=none]/b[acodec!=none]/b[ext=mp4]",
                         "-x", "--audio-format", "mp3",
                         "--sleep-requests", "0.5", "--extractor-retries", "1",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 900)
