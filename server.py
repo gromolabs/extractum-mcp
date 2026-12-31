@@ -620,13 +620,11 @@ def download_audio(url, tmp, m=None):
     b[acodec!=none][vcodec!=none]), each ffprobe-verified."""
     errs = []
     metas = [m] if m else []
-    if not metas or not audio_candidates(metas[0]):
-        alt, alt_errs = _alt_metas(url)
-        metas += alt
-        errs += alt_errs
-    # (1)+(2) direct candidates from every meta we hold
+    # (1) direct candidates from meta already fetched; (2) if every one
+    # fails (e.g. Render progressive file truly has no audio stream,
+    # measured 2026-12-31), alternate-form re-extraction candidates.
     tried_urls = set()
-    for mm in metas:
+    def try_direct(mm):
         for cand in audio_candidates(mm):
             if cand["url"] in tried_urls:
                 continue
@@ -639,7 +637,20 @@ def download_audio(url, tmp, m=None):
                 continue
             if _has_audio_stream(p):
                 return p
-            errs.append(f"direct {cand['kind']}/{cand['format_id']}: no audio stream (ffprobe)")
+            errs.append(f"direct {cand['kind']}/{cand['format_id']}: "
+                        f"no audio stream (ffprobe, {os.path.getsize(p)}B)")
+        return None
+    for mm in metas:
+        hit = try_direct(mm)
+        if hit:
+            return hit
+    alt, alt_errs = _alt_metas(url)
+    errs += alt_errs
+    metas += alt
+    for mm in alt:
+        hit = try_direct(mm)
+        if hit:
+            return hit
     # (3) embed progressive (video+sound) — absent on some reels, measured
     emb = _ig_embed(url)
     if emb:
