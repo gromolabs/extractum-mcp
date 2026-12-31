@@ -433,16 +433,54 @@ def deepgram_url(media_url):
     with urllib.request.urlopen(req, timeout=120) as r:
         return _deepgram_parse(json.loads(r.read()))
 
-def smallest_progressive(m):
-    """Smallest direct A+V MP4 — audio is what ASR needs, video size is waste."""
+def smallest_audio_source(m):
+    """Smallest direct file that actually carries audio, for ASR.
+
+    Measured 2026-12-31 (reel DcbZauttYpI): formats were an audio-only DASH
+    m4a (~410KB), progressive MP4s with sound (~18.7MB, codecs unknown in
+    meta) and video-only DASH up to 1080x1920. The old path handed ASR the
+    18.7MB progressive file and, on fallback, let yt-dlp's default format
+    selection run with -x — which picks the video-only DASH file when no
+    audio-bearing format is in its candidate set, dying in ffprobe with
+    'unable to obtain file audio codec'. Audio-only first, then explicit
+    A+V, then unknown-codec progressive; video-only (acodec=none) is
+    never an ASR source. Returns (url, ext, kind) or (None, None, None).
+    """
     fmts = [f for f in (m.get("formats") or []) if f.get("url")]
-    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None and f.get("ext") == "mp4"]
-    if unk:
-        return min(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id","")).isdigit() else 99)["url"]
-    av = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")]
+    audio_only = [f for f in fmts if f.get("vcodec") == "none"
+                  and f.get("acodec") not in (None, "none")]
+    if audio_only:
+        b = min(audio_only, key=lambda f: (f.get("filesize") or f.get("filesize_approx")
+                                           or (f.get("abr") or 9999) * 1000))
+        return b["url"], (b.get("ext") or "m4a"), "audio-only"
+    av = [f for f in fmts if f.get("vcodec") not in (None, "none")
+          and f.get("acodec") not in (None, "none")]
     if av:
-        return min(av, key=lambda f: (f.get("height") or 9999))["url"]
-    return None
+        b = min(av, key=lambda f: (f.get("height") or 9999))
+        return b["url"], (b.get("ext") or "mp4"), "audio+video"
+    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None
+           and f.get("ext") == "mp4"]
+    if unk:
+        b = min(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id", "")).isdigit() else 99)
+        return b["url"], "mp4", "progressive-unknown-codec"
+    return None, None, None
+
+def smallest_progressive(m):
+    """Back-compat wrapper: URL of smallest_audio_source, or None."""
+    return smallest_audio_source(m)[0]
+
+def _has_audio_stream(path):
+    """ffprobe-verify a file carries an audio stream before ASR sees it.
+    A video-only file must fall through to the next route, never reach
+    Deepgram/Whisper and surface as a raw ffprobe error (2026-12-31)."""
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    try:
+        rc, out, _err = run([ffprobe, "-v", "error", "-select_streams", "a",
+                             "-show_entries", "stream=codec_type",
+                             "-of", "csv=p=0", path], 60)
+    except Exception:
+        return False
+    return rc == 0 and "audio" in (out or "")
 
 def deepgram_asr(audio):
     """Deepgram Nova-3 (Hindi/Bengali/English code-switching) when a key is set.
@@ -459,8 +497,15 @@ def deepgram_asr(audio):
         data = f.read()
     url = ("https://api.deepgram.com/v1/listen?model=nova-3&language=multi"
            "&language_hint=en&language_hint=hi&language_hint=bn&smart_format=true")
+    # Content-Type must match the actual file: ASR sources are now often
+    # m4a/mp4 (2026-12-31), and labelling them audio/mpeg invites a
+    # decode rejection that the old code swallowed silently.
+    ctype = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "video/mp4",
+             ".wav": "audio/wav", ".webm": "audio/webm", ".ogg": "audio/ogg",
+             ".opus": "audio/opus"}.get(os.path.splitext(audio)[1].lower(),
+                                         "application/octet-stream")
     req = urllib.request.Request(url, data=data, headers={
-        "Authorization": f"Token {key}", "Content-Type": "audio/mpeg"})
+        "Authorization": f"Token {key}", "Content-Type": ctype})
     with urllib.request.urlopen(req, timeout=120) as r:
         j = json.loads(r.read())
     alt = j["results"]["channels"][0]["alternatives"][0]
@@ -494,10 +539,50 @@ def asr(audio):
     raise RuntimeError("No ASR available: pip install faster-whisper, or set EXTRACTUM_WHISPER_CLI + EXTRACTUM_WHISPER_MODEL_FILE")
 
 def download_audio(url, tmp):
-    rc, out, err = run([YTDLP, "-x", "--audio-format", "mp3", "-o", os.path.join(tmp, "a.%(ext)s"), url], 600)
-    if rc != 0:
-        raise RuntimeError(f"audio download failed: {err.strip()[-500:]}")
-    return os.path.join(tmp, "a.mp3")
+    """Audio file for ASR, with the format chosen explicitly.
+
+    Measured 2026-12-31: yt-dlp's default selection with -x picks a
+    video-only DASH format when no audio-bearing format is in its
+    candidate set, then dies in ffprobe ('unable to obtain file audio
+    codec'). Order: (1) explicit audio-bearing selector, (2) Instagram
+    embed progressive (video+sound) extracted with ffmpeg, (3) default
+    selection as a last resort. Every result is ffprobe-verified to
+    carry an audio stream before it is returned.
+    """
+    dst = os.path.join(tmp, "a.mp3")
+    errs = []
+    for selector in ("ba[acodec!=none]/b[acodec!=none]", None):
+        cmd = [YTDLP, "-x", "--audio-format", "mp3",
+               "--sleep-requests", "0.5", "--extractor-retries", "1",
+               "-o", os.path.join(tmp, "a.%(ext)s"), _canonical(url)]
+        if selector:
+            cmd[1:1] = ["-f", selector]
+        rc, out, err = run(cmd, 600)
+        if rc == 0 and os.path.isfile(dst) and _has_audio_stream(dst):
+            return dst
+        errs.append((err or "").strip()[-200:] or f"rc={rc} no audio stream")
+        if selector is None:
+            break
+        # Explicit selector found nothing audio-bearing: try the embed
+        # progressive route before the default-selection last resort.
+        emb = _ig_embed(url)
+        if emb:
+            try:
+                import urllib.request
+                src = os.path.join(tmp, "embed.mp4")
+                req = urllib.request.Request(emb["download_url"],
+                                             headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=180) as r, open(src, "wb") as fh:
+                    shutil.copyfileobj(r, fh, 1024 * 256)
+                rc2, _o, err2 = run([FFMPEG, "-y", "-i", src, "-vn",
+                                     "-codec:a", "libmp3lame", "-q:a", "2", dst], 600)
+                if rc2 == 0 and os.path.isfile(dst) and _has_audio_stream(dst):
+                    return dst
+                errs.append("embed: " + ((err2 or "").strip()[-200:] or "no audio stream"))
+            except Exception as e:
+                errs.append(f"embed: {e}")
+    raise RuntimeError("audio download failed (no audio-bearing format): "
+                       + " | ".join(errs)[:500])
 
 
 # --- YouTube caption routes avoiding yt-dlp player bot block ---
@@ -817,15 +902,19 @@ def get_transcript(url):
             req = urllib.request.Request(durl, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=120) as r, open(pth, "wb") as fh:
                 shutil.copyfileobj(r, fh, 1024 * 256)
+            if not _has_audio_stream(pth):
+                raise _friendly(RuntimeError("embed file has no audio stream"), url)
             text, source = asr(pth)
         return {"transcript": text, "source": source, "title": emb["title"],
                 "timing_s": round(time.time() - t0, 2)}
     text, source = captions_text(m)
     if text:
         return {"transcript": text, "source": source, "title": m.get("title")}
-    # Fast path: hand Deepgram the smallest direct CDN URL from meta we already
-    # have — no second yt-dlp run, no download, no ffmpeg, no upload.
-    durl = smallest_progressive(m)
+    # Fast path: hand Deepgram the smallest audio-bearing direct CDN URL
+    # from meta we already have — audio-only DASH when it exists (~410KB
+    # on reel DcbZauttYpI, measured 2026-12-31) instead of the ~18.7MB
+    # progressive file; never a video-only DASH format.
+    durl, dext, _dkind = smallest_audio_source(m)
     if durl and os.environ.get("DEEPGRAM_API_KEY"):
         try:
             text, source = deepgram_url(durl)
@@ -838,10 +927,12 @@ def get_transcript(url):
             # Direct CDN download + Deepgram bytes: still skips yt-dlp/ffmpeg.
             try:
                 import urllib.request
-                p = os.path.join(tmp, "a.mp4")
+                p = os.path.join(tmp, "a." + (dext or "mp4"))
                 req = urllib.request.Request(durl, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=60) as r, open(p, "wb") as fh:
                     shutil.copyfileobj(r, fh, 1024 * 256)
+                if not _has_audio_stream(p):
+                    raise RuntimeError("direct source has no audio stream")
                 text, source = asr(p)
                 return {"transcript": text, "source": source, "title": m.get("title"),
                         "timing_s": round(time.time() - t0, 2)}
@@ -956,7 +1047,12 @@ def download_mp3(url, out_dir=None):
     check_url(url)
     d = out_dir or OUT; os.makedirs(d, exist_ok=True)
     since = time.time()
-    rc, out, err = run([YTDLP, "-x", "--audio-format", "mp3",
+    # Explicit audio-bearing selector: default selection with -x can pick
+    # a video-only DASH format and die in ffprobe (measured 2026-12-31).
+    # If no audio-bearing format exists, rc != 0 and the embed route below
+    # (progressive video+sound) takes over.
+    rc, out, err = run([YTDLP, "-f", "ba[acodec!=none]/b[acodec!=none]",
+                        "-x", "--audio-format", "mp3",
                         "--sleep-requests", "0.5", "--extractor-retries", "1",
                         "-o", os.path.join(d, "%(title).80s.%(ext)s"), "--print", "after_move:filepath", _canonical(url)], 900)
     if rc != 0:
