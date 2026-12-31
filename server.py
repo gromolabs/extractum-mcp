@@ -274,7 +274,9 @@ def direct_progressive(m):
     if av:
         b = max(av, key=lambda f: ((f.get("height") or 0), (f.get("tbr") or 0)))
         return b["url"], b
-    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None and f.get("ext") == "mp4"]
+    # Render marks these acodec="none" with vcodec=None (2026-12-31);
+    # codec info absent, file carries sound.
+    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") in (None, "none") and f.get("ext") == "mp4"]
     if unk:
         b = max(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id","")).isdigit() else 0)
         return b["url"], b
@@ -466,7 +468,13 @@ def audio_candidates(m):
           and f.get("acodec") not in (None, "none")]
     for f in sorted(av, key=lambda f: (f.get("height") or 9999)):
         add(f, "audio+video")
-    unk = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None
+    # Render's yt-dlp marks Instagram progressive formats vcodec=None,
+    # acodec="none" (measured live 2026-12-31: formats 0/1/2) although
+    # the file carries sound — locally the same formats are None/None.
+    # Unknown vcodec means codec info is absent, not video-only; every
+    # candidate is ffprobe-verified before ASR, so including them is safe.
+    unk = [f for f in fmts if f.get("vcodec") is None
+           and f.get("acodec") in (None, "none")
            and f.get("ext") in ("mp4", "mov", "webm")]
     for f in sorted(unk, key=lambda f: int(f["format_id"]) if str(f.get("format_id", "")).isdigit() else 99):
         add(f, "progressive-unknown-codec")
